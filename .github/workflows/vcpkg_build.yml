@@ -82,12 +82,12 @@ jobs:
           vcpkg-artifactory-url: ${{secrets.VCPKG_ARTIFACTORY_URL}}
           vcpkg-artifactory-token: ${{secrets.VCPKG_ARTIFACTORY_TOKEN}}
 
-      - name: Sentry upload
-        if: startsWith(runner.os, 'Windows')
-        uses: ManiVaultStudio/github-actions/sentry@feature/vcpkg_artifactory
-        with:
-            sentry-upload: startsWith(github.ref, 'refs/heads/release/')
-            sentry-url: ${{secrets.LKEB_SENTRY_URL }}
-            sentry-org: ${{secrets.LKEB_SENTRY_ORG }}
-            sentry-project: ${{secrets.LKEB_SENTRY_PROJECT }}
-            sentry-auth-token: ${{secrets.LKEB_SENTRY_AUTH_TOKEN }}
+      # - name: Sentry upload
+      #   if: startsWith(runner.os, 'Windows')
+      #   uses: ManiVaultStudio/github-actions/sentry@feature/vcpkg_artifactory
+      #   with:
+      #       sentry-upload: startsWith(github.ref, 'refs/heads/release/')
+      #       sentry-url: ${{secrets.LKEB_SENTRY_URL }}
+      #       sentry-org: ${{secrets.LKEB_SENTRY_ORG }}
+      #       sentry-project: ${{secrets.LKEB_SENTRY_PROJECT }}
+      #       sentry-auth-token: ${{secrets.LKEB_SENTRY_AUTH_TOKEN }}
