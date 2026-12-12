@@ -7,6 +7,7 @@
 #include "SettingsAction.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <tuple>
 #include <vector>
@@ -28,7 +29,7 @@ class PCAWorker : public QObject
     Q_OBJECT
 
 public:
-    PCAWorker(std::shared_ptr<std::vector<float>> data, size_t num_dims, size_t num_comps, math::PCA_ALG algorithm, math::DATA_NORM norm, bool std_orient);
+    PCAWorker(std::function<void(size_t, size_t, float*)> load_block, size_t num_rows, size_t num_dims, size_t num_comps, math::PCA_ALG algorithm, math::DATA_NORM norm, bool std_orient);
 
     std::tuple<std::vector<float>&, size_t> getResults() { return { _pca_out, _num_comps }; }
 
@@ -39,7 +40,8 @@ public slots:
     void compute();
 
 private:
-    std::shared_ptr<std::vector<float>> _data;
+    std::function<void(size_t, size_t, float*)> _load_block;
+    size_t _num_rows;
     size_t _num_dims;
     size_t _num_comps;
     bool _std_orient;

@@ -87,8 +87,9 @@ static std::ostream& operator<<(std::ostream& o, math::DATA_NORM norm)
 /// ////////// ///
 /// PCA WORKER ///
 /// ////////// ///
-PCAWorker::PCAWorker(std::shared_ptr<std::vector<float>> data, size_t num_dims, size_t num_comps, math::PCA_ALG algorithm, math::DATA_NORM norm, bool std_orient) :
-    _data(data), 
+PCAWorker::PCAWorker(std::function<void(size_t, size_t, float*)> load_block, size_t num_rows, size_t num_dims, size_t num_comps, math::PCA_ALG algorithm, math::DATA_NORM norm, bool std_orient) :
+    _load_block(std::move(load_block)),
+    _num_rows(num_rows),
     _num_dims(num_dims),
     _num_comps(num_comps), 
     _std_orient(std_orient),
@@ -100,11 +101,16 @@ PCAWorker::PCAWorker(std::shared_ptr<std::vector<float>> data, size_t num_dims, 
 void PCAWorker::compute() {
     bool pca_success = false;
 
-    utils::timer([&]() {
-        pca_success = math::pca(*_data, /* number of dimension = */ _num_dims, /* transformed PCA data = */ _pca_out, /* number of pca components = */ _num_comps,
-                                       /* pca algorithm = */ _algorithm, /* data normalization = */ _norm, /* stdOrientation = */ _std_orient);
-        },
-        "PCA computation time (ms)");
+    try {
+        utils::timer([&]() {
+            pca_success = math::pcaStream(_load_block, _num_rows, _num_dims, _pca_out, _num_comps, _algorithm, _norm, _std_orient);
+        }, "PCA computation time (ms)");
+        if (!pca_success && _pca_out.empty())
+            _pca_out.assign(_num_rows * _num_comps, 0.0f);
+    } catch (const std::exception& error) {
+        std::cerr << "PCA computation failed: " << error.what() << std::endl;
+        _pca_out.assign(_num_rows * _num_comps, 0.0f);
+    }
 
     emit resultReady(pca_success);
 }
@@ -195,9 +201,27 @@ void PCAPlugin::computePCA()
     task.setDescription("Computing...");
 
     // Get data 
-    std::vector<float> data;
     std::vector<unsigned int> dimensionIndices;
-    getDataFromCore(getInputDataset<Points>(), data, dimensionIndices);
+    const auto inputDataset = getInputDataset<Points>();
+    const auto enabledDimensions = _dimensionSelectionAction.getPickerAction().getEnabledDimensions();
+    for (uint32_t i = 0; i < inputDataset->getNumDimensions(); ++i)
+        if (enabledDimensions[i])
+            dimensionIndices.push_back(i);
+    const auto numRows = inputDataset->isFull() ? inputDataset->getNumPoints() : inputDataset->indices.size();
+    const auto numDimensions = dimensionIndices.size();
+    auto loadBlock = [inputDataset, dimensionIndices, numDimensions](size_t firstRow, size_t rowCount, float* output) {
+        for (size_t column = 0; column < numDimensions; ++column) {
+            size_t outputRow = 0;
+            inputDataset->visitRange(firstRow, rowCount, dimensionIndices[column], 1, [&](const PointDataAccessView& view) {
+                if (view.columns != 1 || outputRow > rowCount || view.rows > rowCount - outputRow)
+                    throw std::runtime_error("Point-data range visitor returned an invalid shape");
+                for (uint64_t row = 0; row < view.rows; ++row)
+                    output[(outputRow++ * numDimensions) + column] = plugin_point_streaming::readValue(view, row);
+            });
+            if (outputRow != rowCount)
+                throw std::runtime_error("Point-data range visitor returned an unexpected row count");
+        }
+    };
     size_t num_comps = _settingsAction.getNumberOfComponents().getValue();
 
     // Get settings
@@ -206,7 +230,7 @@ void PCAPlugin::computePCA()
     bool stdOrientation = _settingsAction.getStdAxisOrientation().isChecked();
 
     // Compute in different thread
-    _pcaWorker = new PCAWorker(std::make_shared<std::vector<float>>(std::move(data)), dimensionIndices.size(), num_comps, alg, norm, stdOrientation);
+    _pcaWorker = new PCAWorker(std::move(loadBlock), numRows, numDimensions, num_comps, alg, norm, stdOrientation);
     _pcaWorker->moveToThread(&_workerThread);
 
     // setup pca computation 

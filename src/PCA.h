@@ -2,8 +2,11 @@
 #define PCA_H
 
 #include <cassert>
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -14,6 +17,7 @@
 
 #include <Eigen/Core>
 #include <Eigen/Eigenvalues>
+#include <Eigen/QR>
 #include <Eigen/SVD>
 
 namespace utils {
@@ -40,20 +44,168 @@ namespace utils {
 
 namespace math {
 
+    enum class DATA_NORM { NONE, MEAN, MINMAX };
+    enum class PCA_ALG { SVD, COV };
+
+    // Streaming PCA entry point. The loader fills a row-major block of
+    // num_rows x num_dims floats; the full input matrix is never retained.
+    inline bool pcaStream(const std::function<void(size_t, size_t, float*)>& loadBlock,
+        const size_t num_rows, const size_t num_dims, std::vector<float>& pca_out,
+        size_t& num_comp, const PCA_ALG algorithm = PCA_ALG::SVD,
+        const DATA_NORM norm = DATA_NORM::MINMAX, const bool stdOrientation = true)
+    {
+        if (num_dims == 0 || num_rows == 0)
+            return false;
+
+        if (num_dims == 1) {
+            num_comp = 1;
+            pca_out.resize(num_rows);
+            constexpr size_t blockRows = 512;
+            std::vector<float> block(std::min(blockRows, num_rows));
+            for (size_t first = 0; first < num_rows; first += blockRows) {
+                const auto count = std::min(blockRows, num_rows - first);
+                loadBlock(first, count, block.data());
+                std::copy_n(block.data(), count, pca_out.data() + first);
+            }
+            return false;
+        }
+
+        const size_t maxComponents = std::min(num_rows, num_dims);
+        const size_t components = std::min(num_comp == 0 ? maxComponents : num_comp, maxComponents);
+        num_comp = components;
+        if (components == 0)
+            return false;
+
+        const size_t blockRows = std::min<size_t>(512, std::max<size_t>(1, num_rows / 2));
+        Eigen::VectorXd sums = Eigen::VectorXd::Zero(num_dims);
+        Eigen::VectorXf minima = Eigen::VectorXf::Constant(num_dims, std::numeric_limits<float>::infinity());
+        Eigen::VectorXf maxima = Eigen::VectorXf::Constant(num_dims, -std::numeric_limits<float>::infinity());
+        std::vector<float> raw(std::min(blockRows, num_rows) * num_dims);
+
+        for (size_t first = 0; first < num_rows; first += blockRows) {
+            const auto count = std::min(blockRows, num_rows - first);
+            loadBlock(first, count, raw.data());
+            for (size_t row = 0; row < count; ++row)
+                for (size_t col = 0; col < num_dims; ++col) {
+                    const float value = raw[row * num_dims + col];
+                    sums[col] += value;
+                    minima[col] = std::min(minima[col], value);
+                    maxima[col] = std::max(maxima[col], value);
+                }
+        }
+
+        Eigen::VectorXf offsets(num_dims);
+        Eigen::VectorXf scales = Eigen::VectorXf::Ones(num_dims);
+        for (size_t col = 0; col < num_dims; ++col) {
+            const float mean = static_cast<float>(sums[col] / num_rows);
+            offsets[col] = norm == DATA_NORM::MINMAX ? minima[col] : mean;
+            if (norm != DATA_NORM::NONE) {
+                const float range = maxima[col] - minima[col];
+                if (range >= 0.0001f)
+                    scales[col] = range;
+            }
+        }
+
+        // Compute the mean after the selected normalization, matching the
+        // centering performed by the in-memory implementation.
+        Eigen::VectorXd normalizedSums = Eigen::VectorXd::Zero(num_dims);
+        for (size_t first = 0; first < num_rows; first += blockRows) {
+            const auto count = std::min(blockRows, num_rows - first);
+            loadBlock(first, count, raw.data());
+            for (size_t row = 0; row < count; ++row)
+                for (size_t col = 0; col < num_dims; ++col) {
+                    float value = raw[row * num_dims + col];
+                    if (norm == DATA_NORM::MEAN || norm == DATA_NORM::MINMAX)
+                        value = (value - offsets[col]) / scales[col];
+                    normalizedSums[col] += value;
+                }
+        }
+        Eigen::VectorXf normalizedMean(num_dims);
+        for (size_t col = 0; col < num_dims; ++col)
+            normalizedMean[col] = static_cast<float>(normalizedSums[col] / num_rows);
+
+        Eigen::MatrixXf rFactor;
+        Eigen::MatrixXf covariance;
+        if (algorithm == PCA_ALG::COV)
+            covariance = Eigen::MatrixXf::Zero(num_dims, num_dims);
+
+        for (size_t first = 0; first < num_rows; first += blockRows) {
+            const auto count = std::min(blockRows, num_rows - first);
+            loadBlock(first, count, raw.data());
+            Eigen::MatrixXf block(count, num_dims);
+            for (size_t row = 0; row < count; ++row)
+                for (size_t col = 0; col < num_dims; ++col) {
+                    float value = raw[row * num_dims + col];
+                    if (norm == DATA_NORM::MEAN || norm == DATA_NORM::MINMAX)
+                        value = (value - offsets[col]) / scales[col];
+                    block(row, col) = value - normalizedMean[col];
+                }
+
+            if (algorithm == PCA_ALG::COV) {
+                covariance.noalias() += block.transpose() * block;
+            } else {
+                Eigen::MatrixXf stacked(rFactor.rows() + block.rows(), num_dims);
+                if (rFactor.rows() != 0)
+                    stacked.topRows(rFactor.rows()) = rFactor;
+                stacked.bottomRows(block.rows()) = block;
+                Eigen::HouseholderQR<Eigen::MatrixXf> qr(stacked);
+                const Eigen::Index rows = std::min<Eigen::Index>(num_dims, stacked.rows());
+                rFactor = Eigen::MatrixXf::Zero(num_dims, num_dims);
+                rFactor.topRows(rows) = qr.matrixQR().topRows(rows);
+                for (Eigen::Index row = 0; row < rows; ++row)
+                    for (Eigen::Index col = 0; col < std::min<Eigen::Index>(row, num_dims); ++col)
+                        rFactor(row, col) = 0.0f;
+            }
+        }
+
+        Eigen::MatrixXf principalComponents;
+        if (algorithm == PCA_ALG::COV) {
+            Eigen::SelfAdjointEigenSolver<Eigen::MatrixXf> solver(covariance);
+            if (solver.info() != Eigen::Success)
+                return false;
+            principalComponents = solver.eigenvectors().rightCols(components).rowwise().reverse();
+        } else {
+            Eigen::BDCSVD<Eigen::MatrixXf, Eigen::ComputeThinV> solver(rFactor);
+            if (solver.info() != Eigen::Success)
+                return false;
+            principalComponents = solver.matrixV().leftCols(components);
+        }
+
+        pca_out.resize(num_rows * components);
+        Eigen::VectorXf largestAbs = Eigen::VectorXf::Zero(components);
+        Eigen::VectorXf orientation = Eigen::VectorXf::Ones(components);
+        for (size_t first = 0; first < num_rows; first += blockRows) {
+            const auto count = std::min(blockRows, num_rows - first);
+            loadBlock(first, count, raw.data());
+            Eigen::MatrixXf block(count, num_dims);
+            for (size_t row = 0; row < count; ++row)
+                for (size_t col = 0; col < num_dims; ++col) {
+                    float value = raw[row * num_dims + col];
+                    if (norm == DATA_NORM::MEAN || norm == DATA_NORM::MINMAX)
+                        value = (value - offsets[col]) / scales[col];
+                    block(row, col) = value - normalizedMean[col];
+                }
+            const Eigen::MatrixXf projected = block * principalComponents;
+            for (size_t row = 0; row < count; ++row)
+                for (size_t col = 0; col < components; ++col) {
+                    const float value = projected(row, col);
+                    pca_out[(first + row) * components + col] = value;
+                    if (stdOrientation && std::abs(value) > largestAbs[col]) {
+                        largestAbs[col] = std::abs(value);
+                        orientation[col] = value >= 0.0f ? 1.0f : -1.0f;
+                    }
+                }
+        }
+        if (stdOrientation)
+            for (size_t row = 0; row < num_rows; ++row)
+                for (size_t col = 0; col < components; ++col)
+                    pca_out[row * components + col] *= orientation[col];
+        return true;
+    }
+
     /// //////// ///
     /// SETTINGS ///
     /// //////// ///
-
-    enum class DATA_NORM {
-        NONE,      // no norm 
-        MEAN,      // meanNormalization
-        MINMAX,    // minMaxNormalization, map each column to [0,1]
-    };
-
-    enum class PCA_ALG {
-        SVD,    // Use singular value decomposition, Eigen::BDCSVD
-        COV,    // Compute eigenvalues of covariance matrix of data, Eigen::SelfAdjointEigenSolver
-    };
 
     /// ////////// ///
     /// CONVERSION ///
