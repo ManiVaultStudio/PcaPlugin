@@ -1,15 +1,18 @@
 #include "PcaPlugin.h"
 
 #include "PCA.h"
+#include "StreamedPointData.h"
 
 #include <util/Serialization.h>
 
-#include <PointData/InfoAction.h>
 #include <PointData/PointData.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <iostream>
 #include <ostream>
+#include <stdexcept>
+#include <utility>
 
 Q_PLUGIN_METADATA(IID "studio.manivault.PCAPlugin")
 
@@ -155,7 +158,6 @@ void PCAPlugin::init()
 
     // Automatically focus on the PCA action
     outputDataset->getDataHierarchyItem().select();
-    outputDataset->_infoAction->collapse();
     
     if (inputDataset->getNumPoints() > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))
     {
@@ -204,7 +206,7 @@ void PCAPlugin::computePCA()
     bool stdOrientation = _settingsAction.getStdAxisOrientation().isChecked();
 
     // Compute in different thread
-    _pcaWorker = new PCAWorker(std::make_shared<std::vector<float>>(data), dimensionIndices.size(), num_comps, alg, norm, stdOrientation);
+    _pcaWorker = new PCAWorker(std::make_shared<std::vector<float>>(std::move(data)), dimensionIndices.size(), num_comps, alg, norm, stdOrientation);
     _pcaWorker->moveToThread(&_workerThread);
 
     // setup pca computation 
@@ -263,7 +265,19 @@ void PCAPlugin::getDataFromCore(const mv::Dataset<Points> coreDataset, std::vect
             dimensionIndices.push_back(i);
 
     // populate data
-    coreDataset->populateDataForDimensions<std::vector<float>, std::vector<unsigned int>>(data, dimensionIndices);
+    const auto numDimensions = dimensionIndices.size();
+    for (std::size_t column = 0; column < numDimensions; ++column)
+    {
+        std::size_t outputRow = 0;
+        coreDataset->visitColumns(dimensionIndices[column], 1, [&](const PointDataAccessView& view) {
+            if (view.columns != 1 || outputRow > coreDataset->getNumPoints() || view.rows > coreDataset->getNumPoints() - outputRow)
+                throw std::runtime_error("Point-data column visitor returned an invalid shape");
+            for (std::uint64_t row = 0; row < view.rows; ++row)
+                data[outputRow++ * numDimensions + column] = plugin_point_streaming::readValue(view, row);
+        });
+        if (outputRow != coreDataset->getNumPoints())
+            throw std::runtime_error("Point-data column visitor returned an unexpected row count");
+    }
 }
 
 void PCAPlugin::setPCADataInCore(mv::Dataset<Points> coreDataset, const std::vector<float>& data, size_t num_components)

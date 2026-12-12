@@ -66,6 +66,7 @@ endif()
 set(PLUGIN_SOURCES
     src/PcaPlugin.h
     src/PcaPlugin.cpp
+    src/StreamedPointData.h
     src/SettingsAction.h
     src/SettingsAction.cpp
     src/DimensionSelectionAction.h
