@@ -66,7 +66,6 @@ endif()
 set(PLUGIN_SOURCES
     src/PcaPlugin.h
     src/PcaPlugin.cpp
-    src/StreamedPointData.h
     src/SettingsAction.h
     src/SettingsAction.cpp
     src/DimensionSelectionAction.h
@@ -172,3 +171,16 @@ if(${MV_PCA_UNIT_TESTS})
 	MESSAGE( STATUS "Activate unit tests")
 	add_subdirectory("test")
 endif()
+
+# Shared generic utilities for ManiVault PointData streaming.
+if(NOT TARGET ManiVaultStudio::StreamedPointData)
+    include(FetchContent)
+    FetchContent_Declare(ManiVaultStudioStreamedPointData
+        GIT_REPOSITORY https://github.com/sbvis/manivault-studio-streamed-point-data.git
+        GIT_TAG abfd4672aa85428b7bf987abc9215f7f20ad4467
+    )
+    FetchContent_MakeAvailable(ManiVaultStudioStreamedPointData)
+endif()
+manivault_studio_enable_streamed_point_data_pca()
+target_link_libraries(${PROJECT_NAME} PRIVATE ManiVaultStudio::StreamedPointData)
+target_link_libraries(${PROJECT_NAME} PRIVATE ManiVaultStudio::StreamedPointDataPCA)

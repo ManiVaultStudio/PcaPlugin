@@ -1,7 +1,7 @@
 #include "PcaPlugin.h"
 
 #include "PCA.h"
-#include "StreamedPointData.h"
+#include <ManiVaultStudio/StreamedPointData.h>
 
 #include <util/Serialization.h>
 
@@ -105,11 +105,10 @@ void PCAWorker::compute() {
         utils::timer([&]() {
             pca_success = math::pcaStream(_load_block, _num_rows, _num_dims, _pca_out, _num_comps, _algorithm, _norm, _std_orient);
         }, "PCA computation time (ms)");
-        if (!pca_success && _pca_out.empty())
-            _pca_out.assign(_num_rows * _num_comps, 0.0f);
     } catch (const std::exception& error) {
         std::cerr << "PCA computation failed: " << error.what() << std::endl;
-        _pca_out.assign(_num_rows * _num_comps, 0.0f);
+        _pca_out.clear();
+        pca_success = false;
     }
 
     emit resultReady(pca_success);
@@ -209,18 +208,10 @@ void PCAPlugin::computePCA()
             dimensionIndices.push_back(i);
     const auto numRows = inputDataset->isFull() ? inputDataset->getNumPoints() : inputDataset->indices.size();
     const auto numDimensions = dimensionIndices.size();
-    auto loadBlock = [inputDataset, dimensionIndices, numDimensions](size_t firstRow, size_t rowCount, float* output) {
-        for (size_t column = 0; column < numDimensions; ++column) {
-            size_t outputRow = 0;
-            inputDataset->visitRange(firstRow, rowCount, dimensionIndices[column], 1, [&](const PointDataAccessView& view) {
-                if (view.columns != 1 || outputRow > rowCount || view.rows > rowCount - outputRow)
-                    throw std::runtime_error("Point-data range visitor returned an invalid shape");
-                for (uint64_t row = 0; row < view.rows; ++row)
-                    output[(outputRow++ * numDimensions) + column] = plugin_point_streaming::readValue(view, row);
-            });
-            if (outputRow != rowCount)
-                throw std::runtime_error("Point-data range visitor returned an unexpected row count");
-        }
+    auto loadBlock = [inputDataset, dimensionIndices, block = std::vector<float>{}](
+        const size_t firstRow, const size_t rowCount, float* output) mutable {
+        mv::streamed_point_data::copyRangeForDimensions(inputDataset, block, firstRow, rowCount, dimensionIndices);
+        std::copy(block.begin(), block.end(), output);
     };
     size_t num_comps = _settingsAction.getNumberOfComponents().getValue();
 
@@ -240,14 +231,12 @@ void PCAPlugin::computePCA()
     connect(_pcaWorker, &PCAWorker::resultReady, this, [&](bool pca_success) {
         auto [pca_out, num_comps] = _pcaWorker->getResults();
 
-        // Publish pca to core
-        setPCADataInCore(getOutputDataset<Points>(), pca_out, num_comps);
-
         // Flag the analysis task as finished
-        if (pca_success == true)
+        if (pca_success) {
+            // Publish only a complete result.
+            setPCADataInCore(getOutputDataset<Points>(), pca_out, num_comps);
             task.setFinished();
-        else
-        {
+        } else {
             task.setAborted();
             task.setProgressDescription("Computation failed");
         }
@@ -297,7 +286,7 @@ void PCAPlugin::getDataFromCore(const mv::Dataset<Points> coreDataset, std::vect
             if (view.columns != 1 || outputRow > coreDataset->getNumPoints() || view.rows > coreDataset->getNumPoints() - outputRow)
                 throw std::runtime_error("Point-data column visitor returned an invalid shape");
             for (std::uint64_t row = 0; row < view.rows; ++row)
-                data[outputRow++ * numDimensions + column] = plugin_point_streaming::readValue(view, row);
+                data[outputRow++ * numDimensions + column] = mv::streamed_point_data::readValue(view, row);
         });
         if (outputRow != coreDataset->getNumPoints())
             throw std::runtime_error("Point-data column visitor returned an unexpected row count");
