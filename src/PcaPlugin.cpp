@@ -129,6 +129,19 @@ PCAPlugin::PCAPlugin(const PluginFactory* factory) :
     setSerializationName("PCAPlugin");
 }
 
+PCAPlugin::~PCAPlugin()
+{
+    _workerThread.requestInterruption();
+    _workerThread.quit();
+    _workerThread.wait();
+
+    // The dataset can outlive its analysis when the plugin manager resets first.
+    for (auto& output : getOutputDatasets()) {
+        if (output.isValid() && output->getAnalysis() == this)
+            output->setAnalysis(nullptr);
+    }
+}
+
 void PCAPlugin::init()
 {
     const auto inputDataset = getInputDataset<Points>();
@@ -166,7 +179,7 @@ void PCAPlugin::init()
     
     if (inputDataset->getNumPoints() > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))
     {
-        std::cerr << "PCA: can only handle data with up to std::numeric_limits<uint32_t>::max() points" << std::endl;
+        std::cerr << "PCA: can only handle data with up to std::numeric_limits<int32_t>::max() points" << std::endl;
         _settingsAction.getStartAnalysisAction().setDisabled(true);
     }
 
@@ -184,10 +197,15 @@ void PCAPlugin::init()
 
 void PCAPlugin::computePCA()
 {
+    if (_workerThread.isRunning())
+        return;
+
     std::cout << "PCA Plugin: Setting up..." << std::endl;
 
-    if (_pcaWorker)
-        _pcaWorker->deleteLater();
+    const auto inputDataset = getInputDataset<Points>();
+    const auto enabledDimensions = _dimensionSelectionAction.getPickerAction().getEnabledDimensions();
+    if (!inputDataset.isValid() || enabledDimensions.size() != inputDataset->getNumDimensions())
+        return;
 
     // Disable actions during analysis
     _settingsAction.getStartAnalysisAction().setEnabled(false);
@@ -201,8 +219,6 @@ void PCAPlugin::computePCA()
 
     // Get data 
     std::vector<unsigned int> dimensionIndices;
-    const auto inputDataset = getInputDataset<Points>();
-    const auto enabledDimensions = _dimensionSelectionAction.getPickerAction().getEnabledDimensions();
     for (uint32_t i = 0; i < inputDataset->getNumDimensions(); ++i)
         if (enabledDimensions[i])
             dimensionIndices.push_back(i);
@@ -210,6 +226,8 @@ void PCAPlugin::computePCA()
     const auto numDimensions = dimensionIndices.size();
     auto loadBlock = [inputDataset, dimensionIndices, block = std::vector<float>{}](
         const size_t firstRow, const size_t rowCount, float* output) mutable {
+        if (QThread::currentThread()->isInterruptionRequested())
+            throw std::runtime_error("PCA interrupted during shutdown");
         mv::streamed_point_data::copyRangeForDimensions(inputDataset, block, firstRow, rowCount, dimensionIndices);
         std::copy(block.begin(), block.end(), output);
     };
@@ -223,35 +241,38 @@ void PCAPlugin::computePCA()
     // Compute in different thread
     _pcaWorker = new PCAWorker(std::move(loadBlock), numRows, numDimensions, num_comps, alg, norm, stdOrientation);
     _pcaWorker->moveToThread(&_workerThread);
+    connect(&_workerThread, &QThread::finished, _pcaWorker, &QObject::deleteLater);
 
     // setup pca computation 
     connect(this, &PCAPlugin::startPCA, _pcaWorker, &PCAWorker::compute);               
 
     // get results from PCA
-    connect(_pcaWorker, &PCAWorker::resultReady, this, [&](bool pca_success) {
+    connect(_pcaWorker, &PCAWorker::resultReady, this, [this, numRows](bool pca_success) {
         auto [pca_out, num_comps] = _pcaWorker->getResults();
 
-        // Flag the analysis task as finished
-        if (pca_success) {
-            // Publish only a complete result.
-            setPCADataInCore(getOutputDataset<Points>(), pca_out, num_comps);
-            task.setFinished();
-        } else {
-            task.setAborted();
-            task.setProgressDescription("Computation failed");
+        auto output = getOutputDataset<Points>();
+        const auto input = getInputDataset<Points>();
+        if (output.isValid()) {
+            auto& task = output->getTask();
+            pca_success = pca_success && input.isValid() && input->getNumPoints() == numRows &&
+                num_comps > 0 && pca_out.size() / num_comps == numRows && pca_out.size() % num_comps == 0;
+            if (pca_success) {
+                setPCADataInCore(output, pca_out, num_comps);
+                task.setFinished();
+            } else {
+                task.setAborted();
+                task.setProgressDescription("Computation failed");
+            }
         }
 
-        _pcaWorker->deleteLater();
-
-        _workerThread.quit();           // Signal the thread to quit gracefully
-        if (!_workerThread.wait(500))   // Wait for the thread to actually finish
-            _workerThread.terminate();  // Terminate thread after 0.5 seconds
+        _workerThread.quit();
+        _workerThread.wait();
 
         // Enabled action again
         _settingsAction.getStartAnalysisAction().setEnabled(true);
 
         // Enable users to copy the output to a new data set entry
-        _settingsAction.getPublishNewDataAction().setEnabled(true);
+        _settingsAction.getPublishNewDataAction().setEnabled(pca_success && output.isValid());
 
         std::cout << "PCA Plugin: Finished." << std::endl;
         });
@@ -261,36 +282,6 @@ void PCAPlugin::computePCA()
     // start thread and worker
     _workerThread.start();
     emit startPCA();
-}
-
-void PCAPlugin::getDataFromCore(const mv::Dataset<Points> coreDataset, std::vector<float>& data, std::vector<unsigned int>& dimensionIndices)
-{
-    // Extract the enabled dimensions from the data
-    std::vector<bool> enabledDimensions = _dimensionSelectionAction.getPickerAction().getEnabledDimensions();
-    const auto numEnabledDimensions = std::count_if(enabledDimensions.begin(), enabledDimensions.end(), [](bool b) { return b; });
-
-    // resize output data
-    data.resize((coreDataset->isFull() ? coreDataset->getNumPoints() : coreDataset->indices.size()) * numEnabledDimensions);
-
-    // populate dimensionIndices
-    for (uint32_t i = 0; i < coreDataset->getNumDimensions(); i++)
-        if (enabledDimensions[i])
-            dimensionIndices.push_back(i);
-
-    // populate data
-    const auto numDimensions = dimensionIndices.size();
-    for (std::size_t column = 0; column < numDimensions; ++column)
-    {
-        std::size_t outputRow = 0;
-        coreDataset->visitColumns(dimensionIndices[column], 1, [&](const PointDataAccessView& view) {
-            if (view.columns != 1 || outputRow > coreDataset->getNumPoints() || view.rows > coreDataset->getNumPoints() - outputRow)
-                throw std::runtime_error("Point-data column visitor returned an invalid shape");
-            for (std::uint64_t row = 0; row < view.rows; ++row)
-                data[outputRow++ * numDimensions + column] = mv::streamed_point_data::readValue(view, row);
-        });
-        if (outputRow != coreDataset->getNumPoints())
-            throw std::runtime_error("Point-data column visitor returned an unexpected row count");
-    }
 }
 
 void PCAPlugin::setPCADataInCore(mv::Dataset<Points> coreDataset, const std::vector<float>& data, size_t num_components)
@@ -303,16 +294,23 @@ void PCAPlugin::publishCopy()
 {
     std::cout << "PCA Plugin: Publish a copy of the output dataset." << std::endl;
 
-    // Create new data set
-    auto copyDataset = mv::data().createDataset("Points", "PCA (copy)", getInputDataset());
+    const auto output = getOutputDataset<Points>();
+    if (!output.isValid() || output->getNumDimensions() == 0)
+        return;
 
-    // Get data 
-    std::vector<float> data;
-    std::vector<unsigned int> dimensionIndices;
-    getDataFromCore(getOutputDataset<Points>(), data, dimensionIndices);
+    try {
+        // The input dimension picker does not describe the PCA components.
+        const auto rows = output->getNumPoints();
+        const auto components = output->getNumDimensions();
+        std::vector<float> data;
+        mv::streamed_point_data::copyRows(output, data, 0, rows);
 
-    // Set data
-    setPCADataInCore(copyDataset, data, dimensionIndices.size());
+        Dataset<Points> copyDataset(mv::data().createDataset("Points", "PCA (copy)", getInputDataset()));
+        copyDataset->setData(data.data(), rows, components);
+        events().notifyDatasetDataChanged(copyDataset);
+    } catch (const std::exception& error) {
+        qWarning() << "Unable to publish PCA copy:" << error.what();
+    }
 }
 
 void PCAPlugin::fromVariantMap(const QVariantMap& variantMap)

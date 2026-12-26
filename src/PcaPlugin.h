@@ -67,7 +67,7 @@ public:
     PCAPlugin(const mv::plugin::PluginFactory* factory);
 
     /** Destructor */
-    ~PCAPlugin() override = default;
+    ~PCAPlugin() override;
 
     /* This function is called by the core after the analysis plugin has been created, sets up init data */
     void init() override;
@@ -91,7 +91,6 @@ public: // Serialization
 
 private:
     void computePCA();
-    void getDataFromCore(const mv::Dataset<Points> coreDataset, std::vector<float>& data, std::vector<unsigned int>& indices);
     void setPCADataInCore(mv::Dataset<Points> coreDataset, const std::vector<float>& data, const size_t num_components);
     void publishCopy();
 
