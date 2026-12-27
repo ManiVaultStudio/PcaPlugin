@@ -19,6 +19,69 @@ const std::filesystem::path dataDir = current_file_path.parent_path() / "data";
 
 namespace fs = std::filesystem;
 
+TEST_CASE("PCA reports sample variance relative to the full input", "[PCA][variance]") {
+	// After centering, the two orthogonal columns have squared norms 8 and 2.
+	const std::vector<float> data{ 8, 5, 12, 5, 10, 4, 10, 6 };
+	std::vector<float> scores;
+	std::vector<math::ComponentVariance> stats;
+
+	for (auto alg : { math::PCA_ALG::SVD, math::PCA_ALG::COV }) {
+		CAPTURE(static_cast<int>(alg));
+		size_t count = 1;
+		REQUIRE(math::pca(data, 2, scores, count, alg, math::DATA_NORM::NONE, true, &stats));
+		REQUIRE(stats.size() == 1);
+		REQUIRE(std::abs(stats[0].variance - 8.0 / 3.0) < 1e-5);
+		REQUIRE(std::abs(stats[0].ratio - 0.8) < 1e-5);
+
+		// A target can increase or decrease the requested component count.
+		REQUIRE(math::pca(data, 2, scores, count, alg, math::DATA_NORM::NONE, true, &stats, 0.9));
+		REQUIRE(count == 2);
+		REQUIRE(scores.size() == 8);
+		REQUIRE(stats.size() == 2);
+		REQUIRE(std::abs(stats[1].variance - 2.0 / 3.0) < 1e-5);
+		REQUIRE(std::abs(stats[1].ratio - 0.2) < 1e-5);
+
+		REQUIRE(math::pca(data, 2, scores, count, alg, math::DATA_NORM::NONE, false, &stats, 0.75));
+		REQUIRE(count == 1);
+		REQUIRE(scores.size() == 4);
+		REQUIRE(stats.size() == 1);
+
+		// Scaling the columns to equal ranges changes the variance split.
+		REQUIRE(math::pca(data, 2, scores, count, alg, math::DATA_NORM::MINMAX, true, &stats, 0.75));
+		REQUIRE(count == 2);
+		REQUIRE(std::abs(stats[0].ratio - 0.5) < 1e-5);
+
+		REQUIRE(math::pca(data, 2, scores, count, alg, math::DATA_NORM::NONE, true, nullptr, 0.7));
+		REQUIRE(count == 1);
+		REQUIRE(scores.size() == 4);
+	}
+}
+
+TEST_CASE("PCA handles zero variance and reusing the output", "[PCA][variance]") {
+	const std::vector<float> data{ 1, 2, 3, 1, 2, 3 };
+	std::vector<float> scores;
+	std::vector<math::ComponentVariance> stats;
+	for (auto alg : { math::PCA_ALG::SVD, math::PCA_ALG::COV }) {
+		size_t count = 3;
+		REQUIRE(math::pca(data, 3, scores, count, alg, math::DATA_NORM::NONE, true, &stats));
+		REQUIRE(count == 2);
+		REQUIRE(stats.size() == count);
+		for (const auto& stat : stats) {
+			REQUIRE(stat.variance == 0);
+			REQUIRE(stat.ratio == 0);
+		}
+		REQUIRE(math::pca(data, 3, scores, count, alg, math::DATA_NORM::NONE, true, &stats, 0.9));
+		REQUIRE(count == 1);
+		REQUIRE(stats.size() == 1);
+		REQUIRE(stats[0].ratio == 0);
+		REQUIRE_FALSE(math::pca(data, 3, scores, count, alg, math::DATA_NORM::NONE, true, &stats, 1.1));
+		REQUIRE(stats.empty());
+		REQUIRE_FALSE(math::pca({}, 3, scores, count, alg, math::DATA_NORM::NONE, true, &stats, 0.9));
+		REQUIRE(scores.empty());
+		REQUIRE(count == 0);
+	}
+}
+
 /// Sklearn example data
 /// Test with the example data from the sklearn documentation for their PCA implementation
 /// https://scikit-learn.org/1.1/modules/generated/sklearn.decomposition.PCA.html
