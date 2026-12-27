@@ -26,5 +26,27 @@ git clone https://github.com/ManiVaultStudio/PcaPlugin.git
 - Number of components:
   - Defaults to two
 
+## Explained variance in C++
+
+To keep enough components to explain 95% of the variance, pass a target
+ratio to `math::pca` in `src/PCA.h`. This option is available in the C++
+API. The plugin settings still use a fixed component count.
+
+```cpp
+size_t count = 2;
+std::vector<float> scores;
+std::vector<math::ComponentVariance> stats;
+math::pca(data, num_dims, scores, count, math::PCA_ALG::SVD,
+          math::DATA_NORM::NONE, true, &stats, 0.95);
+```
+
+On success, `count` is the number of columns in the projected data.
+`stats[i].variance` is the sample variance of component `i` after the
+chosen preprocessing. Its `ratio` uses the total variance of **all**
+components, including those omitted from the output. Omit the target
+to request a fixed count and still collect these statistics. For
+constant input, the ratios are zero and a positive target retains
+one zero-valued component.
+
 ## Testing
 You can perform unit tests. Set the cmake variable `MV_PCA_UNIT_TESTS` to build tests. To build the testing project, you'll need to install some further dependencies and create ground truth data; see `test/README.md`.

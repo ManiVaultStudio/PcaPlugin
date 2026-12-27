@@ -207,6 +207,11 @@ namespace math {
     /// PCA ///
     /// /// ///
 
+    struct ComponentVariance {
+        double variance; // sample variance of the projected scores
+        double ratio;    // fraction of variance across all components
+    };
+
     // Number pca components must be in [0, std::min(num_row, num_col)]
     static void checkNumComponents(const size_t num_row, const size_t num_col, size_t& num_comp)
     {
@@ -223,7 +228,7 @@ namespace math {
     }
 
     // data should be have column-wise zero empirical mean 
-    inline Eigen::MatrixXf pcaSVD(const Eigen::MatrixXf& data, const size_t num_comp)
+    inline Eigen::MatrixXf pcaSVD(const Eigen::MatrixXf& data, const size_t num_comp, Eigen::VectorXd* spectrum = nullptr)
     {
         // compute svd
         Eigen::BDCSVD<Eigen::MatrixXf, Eigen::ComputeThinV> svd(data);
@@ -231,11 +236,14 @@ namespace math {
         if(svd.info() != Eigen::Success)
             throw (std::runtime_error("pcaSVD failed. Eigen::ComputationInfo " + std::to_string(static_cast<int32_t>(svd.info()))));
 
+        if (spectrum)
+            *spectrum = svd.singularValues().cast<double>().array().square();
+
         return svd.matrixV()(Eigen::placeholders::all, Eigen::seq(0, num_comp - 1));
     }
 
     // data should be have column-wise zero empirical mean 
-    inline Eigen::MatrixXf pcaCovMat(const Eigen::MatrixXf& data, const size_t num_comp) 
+    inline Eigen::MatrixXf pcaCovMat(const Eigen::MatrixXf& data, const size_t num_comp, Eigen::VectorXd* spectrum = nullptr)
     {
         // covariance matrix
         Eigen::MatrixXf covMat = data.transpose() * data;
@@ -256,7 +264,11 @@ namespace math {
         // with the largest eigenvalues are in the first columns
         Eigen::PermutationMatrix<Eigen::Dynamic, Eigen::Dynamic, size_t> perm(eigenvalueOrderE.transpose());
         eigenvectors = eigenvectors * perm;     // permute columns
-        eigenvalues = perm * eigenvalues;
+
+        // Eigen returns eigenvalues in ascending order. Tiny negative values
+        // from roundoff in X^T X should not contribute negative variance.
+        if (spectrum)
+            *spectrum = eigenvalues.reverse().cast<double>().cwiseMax(0.0);
 
         return eigenvectors(Eigen::placeholders::all, Eigen::seq(0, num_comp - 1));
     }
@@ -266,8 +278,18 @@ namespace math {
         return data * principal_components;
     }
 
-    inline bool pca(const std::vector<float>& data_in, const size_t num_dims, std::vector<float>& pca_out, size_t& num_comp, const PCA_ALG algorithm = PCA_ALG::SVD, const DATA_NORM norm = DATA_NORM::MINMAX, const bool stdOrientation = true)
+    // A target in (0, 1] selects the shortest prefix that accounts for that
+    // fraction of total variance. Zero keeps the requested component count.
+    inline bool pca(const std::vector<float>& data_in, const size_t num_dims, std::vector<float>& pca_out, size_t& num_comp,
+                    const PCA_ALG algorithm = PCA_ALG::SVD, const DATA_NORM norm = DATA_NORM::MINMAX, const bool stdOrientation = true,
+                    std::vector<ComponentVariance>* explained = nullptr, const double targetRatio = 0.0)
     {
+        if (explained)
+            explained->clear();
+
+        if (!(targetRatio >= 0.0 && targetRatio <= 1.0))
+            return false;
+
         // do not transform if data is 1d
         if (num_dims <= 1)
         {
@@ -277,13 +299,20 @@ namespace math {
             return false;
         }
 
+        if (data_in.empty())
+        {
+            num_comp = 0;
+            pca_out.clear();
+            return false;
+        }
+
         // convert std vector to Eigen MatrixXf
         Eigen::MatrixXf data = convertStdVectorToEigenMatrix(data_in, num_dims);
 
         // check number of component against number of rows and columns
         const size_t num_row = data.rows();
         const size_t num_col = data.cols();
-        size_t _num_comp = num_comp;
+        size_t _num_comp = targetRatio > 0.0 ? std::min(num_row, num_col) : num_comp;
         checkNumComponents(num_row, num_col, _num_comp);
 
         assert(num_row * num_col == data_in.size());
@@ -299,12 +328,14 @@ namespace math {
                 return dat;
         };
 
-        // choose which pcaSVD algorithm to use 
+        // Both solvers already compute the full spectrum of X^T X.
+        Eigen::VectorXd spectrum;
+        auto* values = (explained || targetRatio > 0.0) ? &spectrum : nullptr;
         auto pca_alg = [&](const Eigen::MatrixXf& dat) {
             if (algorithm == PCA_ALG::SVD)
-                return pcaSVD(dat, _num_comp);
+                return pcaSVD(dat, _num_comp, values);
             else // algorithm == PCA_ALG::COV
-                return pcaCovMat(dat, _num_comp);
+                return pcaCovMat(dat, _num_comp, values);
         };
 
         // prep data: normalization
@@ -324,7 +355,28 @@ namespace math {
             return false;
         }
 
-        // project data, compute pca components and
+        if (values)
+        {
+            const double total = spectrum.sum();
+            double cumulative = 0.0;
+            for (size_t i = 0; i < _num_comp; ++i)
+            {
+                if (explained)
+                    explained->push_back({ num_row > 1 ? spectrum[i] / (num_row - 1) : 0.0,
+                                           total > 0.0 ? spectrum[i] / total : 0.0 });
+
+                cumulative += spectrum[i];
+                if (targetRatio > 0.0 && cumulative >= targetRatio * total)
+                {
+                    _num_comp = i + 1;
+                    principal_components.conservativeResize(Eigen::NoChange, _num_comp);
+                    break;
+                }
+            }
+        }
+        num_comp = _num_comp;
+
+        // Project only the retained components.
         Eigen::MatrixXf data_transformed = pcaTransform(data_normed, principal_components);
 
         // enforce same orientation (flip axis) for all algorithms 
